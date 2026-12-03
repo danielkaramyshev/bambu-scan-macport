@@ -7,12 +7,14 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Standard CUDA error codes */
@@ -166,6 +168,405 @@ __attribute__((constructor)) static void glock_init_fair(void) {
     if (rc == 0) rc = pthread_mutex_init(&g_lock, &attr);
     if (rc != 0) CUDA_TRACE("g_lock: fairshare policy not applied (%d), keeping default policy\n", rc);
     pthread_mutexattr_destroy(&attr);
+}
+
+
+/* ---- BAMBUSCAN_CUDA_LOCKSTATS=1: g_lock / IPC contention measurement ----
+ * Purpose: every unix op serialises on g_lock and the engine IPC is a single synchronous connection, so a long
+ * DEVICE_SYNC / STREAM_SYNC under g_lock stalls every other thread. This records who waited for whom and how long.
+ * Off (default): one predictable branch per lock / unlock / IPC call, nothing else changes.
+ * On: lock waits are measured only after a failed trylock (with a snapshot of the current holder), statistics are
+ * recorded after g_lock is released, and one log line per write(2) goes to stderr with the prefix [cudart-lock].
+ * BAMBUSCAN_CUDA_LOCKSTATS_MS (default 50): threshold for WAIT / HOLD / IPC lines.
+ * BAMBUSCAN_CUDA_LOCKSTATS_INTERVAL (default 10): seconds between per-op / per-command summaries. */
+enum { LS_NB = 160, LS_NOPS = 41, LS_NCMD = 128, LS_NIPCQ = 16 };
+#define LS_NOCMD 0xffffffffu
+
+typedef struct LsOpStat {
+    uint64_t n, cont, wait_max_ns, hold_max_ns;
+    uint64_t wait[LS_NB], hold[LS_NB];
+} LsOpStat;
+
+typedef struct LsCmdStat {
+    uint64_t n, max_ns;
+    uint64_t rt[LS_NB];
+} LsCmdStat;
+
+/* Current g_lock holder. Written only by the holder (t_acq last), read racily by waiters and the reporter. */
+typedef struct LsHolder {
+    uint64_t t_acq;   /* 0 = free */
+    uint64_t id;
+    uint64_t cmd_t0;
+    uint32_t op;
+    uint32_t cmd;     /* IPC command in flight, LS_NOCMD = none */
+} LsHolder;
+
+typedef struct LsIpcRec { uint32_t cmd; uint64_t rt_ns; } LsIpcRec;
+
+typedef struct LsTls {
+    uint64_t win_tid;          /* set via CUDART_UNIX_LS_THREAD, 0 = unknown */
+    uint64_t pthread_id;
+    uint64_t t_acq, wait_ns, ipc_ns;
+    uint32_t op;
+    int      holding, contended;
+    int      waiters_seen;
+    LsHolder blocker;          /* snapshot taken when trylock failed */
+    LsIpcRec ipcq[LS_NIPCQ];   /* IPC roundtrips under the lock, recorded after unlock */
+    int      ipcq_n;
+} LsTls;
+
+static int g_ls_on = 0;
+static uint64_t g_ls_thr_ns = 50ull * 1000000ull;
+static unsigned g_ls_interval_s = 10;
+static uint64_t g_ls_t0;
+static LsHolder g_ls_h;
+static int g_ls_waiters;
+static LsOpStat g_ls_ops[LS_NOPS];
+static LsCmdStat g_ls_cmds[LS_NCMD];
+static pthread_once_t g_ls_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_ls_rep_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local LsTls t_ls;
+
+/* Names of the unix ops in CudartUnixOp order; glock_acquire() identifies the caller by __func__. */
+static const char *const k_ls_ops[LS_NOPS] = {
+    "unix_init", "unix_shutdown", "unix_alloc", "unix_free", "unix_memcpy", "unix_memcpy_2d", "unix_memset",
+    "unix_mem_info", "unix_register_fatbin", "unix_unregister_fatbin", "unix_register_func", "unix_register_var",
+    "unix_memcpy_to_symbol", "unix_launch_kernel", "unix_func_get_attrs", "unix_occupancy", "unix_stream_create",
+    "unix_stream_destroy", "unix_stream_sync", "unix_device_sync", "unix_event_create", "unix_event_destroy",
+    "unix_event_record", "unix_event_sync", "unix_event_query", "unix_event_elapsed", "unix_stream_wait_event",
+    "unix_device_reset", "unix_array_alloc", "unix_array_free", "unix_memcpy_to_array", "unix_memcpy_2d_array",
+    "unix_surface_create", "unix_surface_destroy", "unix_host_register", "unix_host_unregister",
+    "unix_host_get_devptr", "unix_device_sync" /* DEVICE_WAIT_PTR_CHECK */, "unix_array_get_info", "unix_ls_thread",
+    "other"
+};
+
+static const char *ls_cmd_name(uint32_t cmd) {
+    switch (cmd) {
+#define LS_C(x) case BS_CMD_##x: return #x;
+        LS_C(INIT) LS_C(PING) LS_C(CLIENT_RESET) LS_C(SHM_ALLOC) LS_C(SHM_FREE) LS_C(REGISTER_MODULE)
+        LS_C(UNREGISTER_MODULE) LS_C(MEMCPY_TO_SYMBOL) LS_C(STREAM_CREATE) LS_C(STREAM_DESTROY) LS_C(STREAM_SYNC)
+        LS_C(DEVICE_SYNC) LS_C(EVENT_CREATE) LS_C(EVENT_DESTROY) LS_C(EVENT_RECORD) LS_C(EVENT_SYNC)
+        LS_C(EVENT_ELAPSED) LS_C(EVENT_QUERY) LS_C(STREAM_WAIT_EVENT) LS_C(LAUNCH_BATCH) LS_C(FUNC_GET_ATTRS)
+        LS_C(SURFACE_CREATE) LS_C(SURFACE_DESTROY) LS_C(ARRAY_ALLOC) LS_C(ARRAY_FREE) LS_C(ARRAY_UPLOAD)
+#undef LS_C
+        default: return NULL;
+    }
+}
+
+static inline uint64_t ls_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+static void ls_vlog(const char *fmt, va_list ap) {
+    char buf[640];
+    struct timespec ts;
+    struct tm tm;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    localtime_r(&ts.tv_sec, &tm);
+    int n = snprintf(buf, sizeof(buf), "[cudart-lock] %04d-%02d-%02d %02d:%02d:%02d.%03d ",
+                     tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
+                     (int)(ts.tv_nsec / 1000000));
+    n += vsnprintf(buf + n, sizeof(buf) - (size_t)n - 1, fmt, ap);
+    if (n > (int)sizeof(buf) - 2) n = (int)sizeof(buf) - 2;
+    buf[n++] = '\n';
+    (void)!write(2, buf, (size_t)n);
+}
+
+static void ls_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void ls_log(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    ls_vlog(fmt, ap);
+    va_end(ap);
+}
+
+/* Windows TID when the PE side told us, else the pthread id. */
+static uint64_t ls_self_id(void) {
+    LsTls *t = &t_ls;
+    if (t->win_tid) return t->win_tid;
+    if (!t->pthread_id) { uint64_t id = 0; pthread_threadid_np(NULL, &id); t->pthread_id = id | (1ull << 63); }
+    return t->pthread_id;
+}
+
+static const char *ls_id_str(char *buf, size_t cap, uint64_t id) {
+    if (id >> 63) snprintf(buf, cap, "pthread=%llu", (unsigned long long)(id & ~(1ull << 63)));
+    else snprintf(buf, cap, "tid=%llu", (unsigned long long)id);
+    return buf;
+}
+
+static const char *ls_cmd_str(char *buf, size_t cap, uint32_t cmd) {
+    const char *nm = cmd == LS_NOCMD ? "-" : ls_cmd_name(cmd);
+    if (nm) return nm;
+    snprintf(buf, cap, "CMD%u", cmd);
+    return buf;
+}
+
+#define LS_MS(ns) ((double)(ns) / 1e6)
+
+/* Log-linear histogram in microseconds: 0..7 exact, then 4 sub-buckets per power of two. */
+static int ls_bucket(uint64_t ns) {
+    uint64_t us = ns / 1000u;
+    if (us < 8) return (int)us;
+    int e = 63 - __builtin_clzll(us);
+    int idx = 8 + (e - 3) * 4 + (int)((us >> (e - 2)) & 3u);
+    return idx < LS_NB ? idx : LS_NB - 1;
+}
+
+static uint64_t ls_bucket_upper_ns(int idx) {
+    if (idx < 8) return (uint64_t)(idx + 1) * 1000u;
+    int e = (idx - 8) / 4 + 3, sub = (idx - 8) % 4;
+    return (((uint64_t)(4 + sub + 1)) << (e - 2)) * 1000u;
+}
+
+static void ls_hist_add(uint64_t *h, uint64_t ns) { __atomic_fetch_add(&h[ls_bucket(ns)], 1, __ATOMIC_RELAXED); }
+
+static void ls_max_update(uint64_t *m, uint64_t v) {
+    uint64_t cur = __atomic_load_n(m, __ATOMIC_RELAXED);
+    while (v > cur && !__atomic_compare_exchange_n(m, &cur, v, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+/* Percentile (bucket upper bound, capped at the exact max) of the window cur - prev. */
+static double ls_pct_ms(const uint64_t *cur, const uint64_t *prev, double q, uint64_t max_ns) {
+    uint64_t total = 0, acc = 0;
+    for (int i = 0; i < LS_NB; ++i) total += cur[i] - prev[i];
+    if (!total) return 0.0;
+    uint64_t target = (uint64_t)(q * (double)total + 0.999999);
+    if (target < 1) target = 1;
+    for (int i = 0; i < LS_NB; ++i) {
+        acc += cur[i] - prev[i];
+        if (acc >= target) {
+            uint64_t ub = ls_bucket_upper_ns(i);
+            return LS_MS(ub < max_ns || !max_ns ? ub : max_ns);
+        }
+    }
+    return LS_MS(max_ns);
+}
+
+static int ls_op_index(const char *fn) {
+    for (int i = 0; i < LS_NOPS - 1; ++i)
+        if (!strcmp(fn, k_ls_ops[i])) return i;
+    return LS_NOPS - 1;
+}
+
+static int ls_holder_snapshot(LsHolder *out) {
+    for (int tries = 0; tries < 4; ++tries) {
+        uint64_t t0 = __atomic_load_n(&g_ls_h.t_acq, __ATOMIC_ACQUIRE);
+        if (!t0) return 0;
+        out->id = __atomic_load_n(&g_ls_h.id, __ATOMIC_RELAXED);
+        out->op = __atomic_load_n(&g_ls_h.op, __ATOMIC_RELAXED);
+        out->cmd = __atomic_load_n(&g_ls_h.cmd, __ATOMIC_RELAXED);
+        out->cmd_t0 = __atomic_load_n(&g_ls_h.cmd_t0, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&g_ls_h.t_acq, __ATOMIC_ACQUIRE) == t0) { out->t_acq = t0; return 1; }
+    }
+    return 0;
+}
+
+static void ls_report(int final) {
+    static LsOpStat prev_ops[LS_NOPS];
+    static LsCmdStat prev_cmds[LS_NCMD];
+    static uint64_t prev_t;
+    LsOpStat cur;
+    LsCmdStat curc;
+    char nb[24];
+
+    pthread_mutex_lock(&g_ls_rep_mu);
+    if (!prev_t) prev_t = g_ls_t0;
+    uint64_t now = ls_now();
+    ls_log("SUMMARY%s window=%.1fs (percentiles = bucket upper bound, max exact)", final ? "(final)" : "",
+           prev_t ? (double)(now - prev_t) / 1e9 : 0.0);
+    prev_t = now;
+    for (int i = 0; i < LS_NOPS; ++i) {
+        for (size_t k = 0; k < sizeof(cur) / 8; ++k)
+            ((uint64_t *)&cur)[k] = __atomic_load_n(&((uint64_t *)&g_ls_ops[i])[k], __ATOMIC_RELAXED);
+        /* max values are per window */
+        cur.wait_max_ns = __atomic_exchange_n(&g_ls_ops[i].wait_max_ns, 0, __ATOMIC_RELAXED);
+        cur.hold_max_ns = __atomic_exchange_n(&g_ls_ops[i].hold_max_ns, 0, __ATOMIC_RELAXED);
+        LsOpStat *p = &prev_ops[i];
+        if (cur.n != p->n) {
+            ls_log("OP %s n=%llu cont=%llu wait_ms p50=%.3f p95=%.3f max=%.3f hold_ms p50=%.3f p95=%.3f max=%.3f",
+                   k_ls_ops[i], (unsigned long long)(cur.n - p->n), (unsigned long long)(cur.cont - p->cont),
+                   ls_pct_ms(cur.wait, p->wait, 0.50, cur.wait_max_ns), ls_pct_ms(cur.wait, p->wait, 0.95, cur.wait_max_ns),
+                   LS_MS(cur.wait_max_ns),
+                   ls_pct_ms(cur.hold, p->hold, 0.50, cur.hold_max_ns), ls_pct_ms(cur.hold, p->hold, 0.95, cur.hold_max_ns),
+                   LS_MS(cur.hold_max_ns));
+        }
+        *p = cur;
+    }
+    for (int i = 0; i < LS_NCMD; ++i) {
+        for (size_t k = 0; k < sizeof(curc) / 8; ++k)
+            ((uint64_t *)&curc)[k] = __atomic_load_n(&((uint64_t *)&g_ls_cmds[i])[k], __ATOMIC_RELAXED);
+        curc.max_ns = __atomic_exchange_n(&g_ls_cmds[i].max_ns, 0, __ATOMIC_RELAXED);
+        LsCmdStat *p = &prev_cmds[i];
+        if (curc.n != p->n) {
+            ls_log("CMD %s n=%llu rt_ms p50=%.3f p95=%.3f max=%.3f", ls_cmd_str(nb, sizeof(nb), (uint32_t)i),
+                   (unsigned long long)(curc.n - p->n), ls_pct_ms(curc.rt, p->rt, 0.50, curc.max_ns),
+                   ls_pct_ms(curc.rt, p->rt, 0.95, curc.max_ns), LS_MS(curc.max_ns));
+        }
+        *p = curc;
+    }
+    pthread_mutex_unlock(&g_ls_rep_mu);
+}
+
+/* Once per second: a g_lock held >= threshold with waiters behind it is a stall. */
+static void *ls_reporter(void *arg) {
+    (void)arg;
+    uint64_t next_sum = ls_now() + (uint64_t)g_ls_interval_s * 1000000000ull;
+    for (;;) {
+        struct timespec one = { 1, 0 };
+        nanosleep(&one, NULL);
+        LsHolder h;
+        int waiters = __atomic_load_n(&g_ls_waiters, __ATOMIC_RELAXED);
+        uint64_t now = ls_now();
+        if (waiters > 0 && ls_holder_snapshot(&h) && now - h.t_acq >= g_ls_thr_ns) {
+            char ib[32], cb[24];
+            ls_log("STALL g_lock held %.2f s by %s/op=%s/cmd=%s, waiters=%d", (double)(now - h.t_acq) / 1e9,
+                   ls_id_str(ib, sizeof(ib), h.id), k_ls_ops[h.op < LS_NOPS ? h.op : LS_NOPS - 1],
+                   ls_cmd_str(cb, sizeof(cb), h.cmd), waiters);
+        }
+        if (now >= next_sum) {
+            next_sum = now + (uint64_t)g_ls_interval_s * 1000000000ull;
+            ls_report(0);
+        }
+    }
+    return NULL;
+}
+
+static void ls_start_reporter(void) {
+    pthread_t th;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&at, 256 * 1024);
+    int rc = pthread_create(&th, &at, ls_reporter, NULL);
+    pthread_attr_destroy(&at);
+    ls_log("enabled pid=%d threshold=%llums interval=%us reporter=%s", (int)getpid(),
+           (unsigned long long)(g_ls_thr_ns / 1000000ull), g_ls_interval_s, rc == 0 ? "started" : "FAILED");
+}
+
+static void ls_atexit(void) { ls_report(1); }
+
+__attribute__((constructor)) static void ls_init(void) {
+    const char *e = getenv("BAMBUSCAN_CUDA_LOCKSTATS");
+    if (!e || strcmp(e, "1") != 0) return;
+    const char *ms = getenv("BAMBUSCAN_CUDA_LOCKSTATS_MS");
+    const char *iv = getenv("BAMBUSCAN_CUDA_LOCKSTATS_INTERVAL");
+    if (ms && atoi(ms) > 0) g_ls_thr_ns = (uint64_t)atoi(ms) * 1000000ull;
+    if (iv && atoi(iv) > 0) g_ls_interval_s = (unsigned)atoi(iv);
+    g_ls_t0 = ls_now();
+    g_ls_on = 1;
+    atexit(ls_atexit);  /* the PE side skips op SHUTDOWN on process exit; ls_report() does not touch g_lock */
+}
+
+static void ls_ipc_record(const char *fn_op, uint32_t cmd, uint64_t rt_ns) {
+    LsCmdStat *c = &g_ls_cmds[cmd < LS_NCMD ? cmd : LS_NCMD - 1];
+    __atomic_fetch_add(&c->n, 1, __ATOMIC_RELAXED);
+    ls_hist_add(c->rt, rt_ns);
+    ls_max_update(&c->max_ns, rt_ns);
+    if (rt_ns >= g_ls_thr_ns) {
+        char ib[32], cb[24];
+        ls_log("IPC %s op=%s cmd=%s rt=%.1fms", ls_id_str(ib, sizeof(ib), ls_self_id()), fn_op,
+               ls_cmd_str(cb, sizeof(cb), cmd), LS_MS(rt_ns));
+    }
+}
+
+static void ls_acquire(const char *fn) {
+    LsTls *t = &t_ls;
+    pthread_once(&g_ls_once, ls_start_reporter);
+    t->op = (uint32_t)ls_op_index(fn);
+    t->contended = 0;
+    t->wait_ns = t->ipc_ns = 0;
+    t->ipcq_n = 0;
+    if (pthread_mutex_trylock(&g_lock) != 0) {
+        t->contended = 1;
+        if (!ls_holder_snapshot(&t->blocker)) memset(&t->blocker, 0, sizeof(t->blocker));
+        t->waiters_seen = __atomic_add_fetch(&g_ls_waiters, 1, __ATOMIC_RELAXED);
+        uint64_t w0 = ls_now();
+        pthread_mutex_lock(&g_lock);
+        t->wait_ns = ls_now() - w0;
+        __atomic_sub_fetch(&g_ls_waiters, 1, __ATOMIC_RELAXED);
+    }
+    t->holding = 1;
+    t->t_acq = ls_now();
+    __atomic_store_n(&g_ls_h.id, ls_self_id(), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ls_h.op, t->op, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ls_h.cmd, LS_NOCMD, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_ls_h.t_acq, t->t_acq, __ATOMIC_RELEASE);
+}
+
+static void ls_release(void) {
+    LsTls *t = &t_ls;
+    uint64_t hold_ns = ls_now() - t->t_acq;
+    t->holding = 0;
+    __atomic_store_n(&g_ls_h.t_acq, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_lock);
+
+    /* From here on g_lock is free: bookkeeping and logging no longer delay other threads. */
+    const char *fn = k_ls_ops[t->op];
+    char ib[32], cb[24], bb[32];
+    LsOpStat *s = &g_ls_ops[t->op];
+    __atomic_fetch_add(&s->n, 1, __ATOMIC_RELAXED);
+    ls_hist_add(s->hold, hold_ns);
+    ls_max_update(&s->hold_max_ns, hold_ns);
+    if (t->contended) {
+        __atomic_fetch_add(&s->cont, 1, __ATOMIC_RELAXED);
+        ls_hist_add(s->wait, t->wait_ns);
+        ls_max_update(&s->wait_max_ns, t->wait_ns);
+        if (t->wait_ns >= g_ls_thr_ns) {
+            const LsHolder *b = &t->blocker;
+            ls_log("WAIT %s op=%s wait=%.1fms blocked by %s op=%s cmd=%s held=%.1fms waiters=%d",
+                   ls_id_str(ib, sizeof(ib), ls_self_id()), fn, LS_MS(t->wait_ns),
+                   b->t_acq ? ls_id_str(bb, sizeof(bb), b->id) : "?",
+                   b->t_acq ? k_ls_ops[b->op < LS_NOPS ? b->op : LS_NOPS - 1] : "?",
+                   b->t_acq ? ls_cmd_str(cb, sizeof(cb), b->cmd) : "?",
+                   b->t_acq ? LS_MS(t->t_acq - t->wait_ns - b->t_acq) : 0.0, t->waiters_seen);
+        }
+    }
+    if (hold_ns >= g_ls_thr_ns)
+        ls_log("HOLD %s op=%s hold=%.1fms ipc=%.1fms", ls_id_str(ib, sizeof(ib), ls_self_id()), fn, LS_MS(hold_ns),
+               LS_MS(t->ipc_ns));
+    for (int i = 0; i < t->ipcq_n; ++i) ls_ipc_record(fn, t->ipcq[i].cmd, t->ipcq[i].rt_ns);
+    t->ipcq_n = 0;
+}
+
+static inline void glock_acquire_op(const char *fn) {
+    if (__builtin_expect(g_ls_on, 0)) ls_acquire(fn);
+    else pthread_mutex_lock(&g_lock);
+}
+#define glock_acquire() glock_acquire_op(__func__)
+
+static inline void glock_release(void) {
+    if (__builtin_expect(g_ls_on, 0)) ls_release();
+    else pthread_mutex_unlock(&g_lock);
+}
+
+static int ls_ipc_call_timed(BsIpcClient *c, uint32_t cmd, const void *req, uint32_t req_len, uint32_t *st,
+                             void **resp, uint32_t *resp_len, int *fd) {
+    LsTls *t = &t_ls;
+    uint64_t t0 = ls_now();
+    if (t->holding) {
+        __atomic_store_n(&g_ls_h.cmd_t0, t0, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ls_h.cmd, cmd, __ATOMIC_RELAXED);
+    }
+    int rc = bs_ipc_call(c, cmd, req, req_len, st, resp, resp_len, fd);
+    uint64_t rt = ls_now() - t0;
+    if (t->holding) {
+        __atomic_store_n(&g_ls_h.cmd, LS_NOCMD, __ATOMIC_RELAXED);
+        t->ipc_ns += rt;
+        if (t->ipcq_n < LS_NIPCQ) { t->ipcq[t->ipcq_n].cmd = cmd; t->ipcq[t->ipcq_n++].rt_ns = rt; return rc; }
+    }
+    ls_ipc_record(t->holding ? k_ls_ops[t->op] : "-", cmd, rt);
+    return rc;
+}
+
+static inline int ls_ipc_call(BsIpcClient *c, uint32_t cmd, const void *req, uint32_t req_len, uint32_t *st,
+                              void **resp, uint32_t *resp_len, int *fd) {
+    if (__builtin_expect(g_ls_on, 0)) return ls_ipc_call_timed(c, cmd, req, req_len, st, resp, resp_len, fd);
+    return bs_ipc_call(c, cmd, req, req_len, st, resp, resp_len, fd);
+}
+#define bs_ipc_call(...) ls_ipc_call(__VA_ARGS__)
+
+/* Op 39: the PE side tells us the Windows TID of the calling thread so log lines match the PE's [cudart-pe] lines. */
+static int unix_ls_thread(void *args) {
+    if (args) t_ls.win_tid = ((CudartLsThreadArgs *)args)->tid;
+    return 0;
 }
 
 static inline uint64_t align_up_u64(uint64_t v, uint64_t a) {
@@ -591,7 +992,7 @@ static void reset_arrays_locked(void);
 
 static int unix_init(void *args) {
     CudartInitArgs *a = (CudartInitArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     int err = ensure_engine_ready_locked();
     if (err == BS_CUDA_SUCCESS) {
         a->total_global_mem = g_init_resp.total_unified_mem_bytes;
@@ -604,7 +1005,7 @@ static int unix_init(void *args) {
         snprintf(a->device_name, sizeof(a->device_name), "%s", g_init_resp.device_name);
     }
     a->cuda_err = err;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
@@ -671,9 +1072,10 @@ static void reset_client_state_locked(int reset_modules) {
 
 static int unix_shutdown(void *args) {
     (void)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     reset_client_state_locked(1);
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
+    if (__builtin_expect(g_ls_on, 0)) ls_report(1);
     return 0;
 }
 
@@ -783,29 +1185,29 @@ static int free_mem_locked(uint64_t ptr) {
 
 static int unix_alloc(void *args) {
     CudartAllocArgs *a = (CudartAllocArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     uint64_t cpu_ptr = 0;
     a->cuda_err = alloc_mem_locked(a->size_bytes, &cpu_ptr, NULL);
     a->ptr = cpu_ptr;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_free(void *args) {
     CudartFreeArgs *a = (CudartFreeArgs *)args;
     if (!a->ptr) { a->cuda_err = BS_CUDA_SUCCESS; return 0; }
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     a->cuda_err = free_mem_locked(a->ptr);
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_memcpy(void *args) {
     CudartMemcpyArgs *a = (CudartMemcpyArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     int err = ensure_engine_ready_locked();
-    if (err != BS_CUDA_SUCCESS) { a->cuda_err = err; pthread_mutex_unlock(&g_lock); return 0; }
-    if (a->count_bytes == 0) { a->cuda_err = BS_CUDA_SUCCESS; pthread_mutex_unlock(&g_lock); return 0; }
+    if (err != BS_CUDA_SUCCESS) { a->cuda_err = err; glock_release(); return 0; }
+    if (a->count_bytes == 0) { a->cuda_err = BS_CUDA_SUCCESS; glock_release(); return 0; }
 
     int dst_dev = 0, src_dev = 0;
     uint64_t dst_gpu = ptr_to_gpu_va(a->dst, &dst_dev);
@@ -827,7 +1229,7 @@ static int unix_memcpy(void *args) {
             err = flush_batch_locked(sb, 0);
         }
         a->cuda_err = err;
-        pthread_mutex_unlock(&g_lock);
+        glock_release();
         return 0;
     }
 
@@ -839,13 +1241,13 @@ static int unix_memcpy(void *args) {
         memmove(d_cpu, s_cpu, (size_t)a->count_bytes);
     }
     a->cuda_err = err;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_memcpy_2d(void *args) {
     CudartMemcpy2DArgs *a = (CudartMemcpy2DArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     int err = a->is_async ? flush_stream_locked(a->stream_handle, 1) : flush_all_streams_locked(1);
     if (err == BS_CUDA_SUCCESS && a->width_bytes > 0 && a->height > 0) {
         uint8_t *d = (uint8_t *)(uintptr_t)ptr_to_cpu_ptr(a->dst, NULL);
@@ -855,16 +1257,16 @@ static int unix_memcpy_2d(void *args) {
         }
     }
     a->cuda_err = err;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_memset(void *args) {
     CudartMemsetArgs *a = (CudartMemsetArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     int err = ensure_engine_ready_locked();
-    if (err != BS_CUDA_SUCCESS) { a->cuda_err = err; pthread_mutex_unlock(&g_lock); return 0; }
-    if (a->count_bytes == 0) { a->cuda_err = BS_CUDA_SUCCESS; pthread_mutex_unlock(&g_lock); return 0; }
+    if (err != BS_CUDA_SUCCESS) { a->cuda_err = err; glock_release(); return 0; }
+    if (a->count_bytes == 0) { a->cuda_err = BS_CUDA_SUCCESS; glock_release(); return 0; }
 
     int is_dev = 0;
     uint64_t dst_gpu = ptr_to_gpu_va(a->dst, &is_dev);
@@ -890,13 +1292,13 @@ static int unix_memset(void *args) {
         memset(d_cpu, a->value & 0xFF, (size_t)a->count_bytes);
     }
     a->cuda_err = err;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_mem_info(void *args) {
     CudartMemInfoArgs *a = (CudartMemInfoArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     int err = ensure_engine_ready_locked();
     if (err == BS_CUDA_SUCCESS) {
         uint32_t st = BS_ERR_IO;
@@ -915,17 +1317,17 @@ static int unix_mem_info(void *args) {
         free(resp);
     }
     a->cuda_err = err;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_register_fatbin(void *args) {
     CudartRegisterFatbinArgs *a = (CudartRegisterFatbinArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     int err = ensure_engine_ready_locked();
     if (err != BS_CUDA_SUCCESS) {
         a->cuda_err = err;
-        pthread_mutex_unlock(&g_lock);
+        glock_release();
         return 0;
     }
 
@@ -1014,7 +1416,7 @@ static int unix_register_fatbin(void *args) {
     if (!best_ptx || best_ptx_len == 0) {
         free(best_ptx);
         a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE;
-        pthread_mutex_unlock(&g_lock);
+        glock_release();
         return 0;
     }
 
@@ -1040,7 +1442,7 @@ static int unix_register_fatbin(void *args) {
         free(resp_raw);
         free(best_ptx);
         a->cuda_err = (rc != 0) ? BS_CUDA_ERROR_LAUNCH_FAILED : map_bs_err(st);
-        pthread_mutex_unlock(&g_lock);
+        glock_release();
         return 0;
     }
 
@@ -1090,13 +1492,13 @@ static int unix_register_fatbin(void *args) {
     g_modules[g_mod_count++] = mod;
     a->fatbin_handle = mod_id;
     a->cuda_err = BS_CUDA_SUCCESS;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_unregister_fatbin(void *args) {
     CudartUnregisterFatbinArgs *a = (CudartUnregisterFatbinArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     for (size_t i = 0; i < g_mod_count; ++i) {
         if (g_modules[i]->fatbin_handle == a->fatbin_handle) {
             ModuleRec *mod = g_modules[i];
@@ -1123,7 +1525,7 @@ static int unix_unregister_fatbin(void *args) {
             break;
         }
     }
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
@@ -1138,7 +1540,7 @@ static int unix_register_func(void *args) {
     CudartRegisterFuncArgs *a = (CudartRegisterFuncArgs *)args;
     const char *dname = (const char *)(uintptr_t)a->device_name_ptr;
     if (!dname) { a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE; return 0; }
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     ModuleRec *mod = NULL;
     for (size_t i = 0; i < g_mod_count; ++i) {
         if (g_modules[i]->fatbin_handle == a->fatbin_handle) { mod = g_modules[i]; break; }
@@ -1155,7 +1557,7 @@ static int unix_register_func(void *args) {
     if (!found) {
         CUDA_TRACE("register %s: not found in module\n", dname);
         a->cuda_err = BS_CUDA_ERROR_INVALID_DEVICE_FUNCTION;
-        pthread_mutex_unlock(&g_lock);
+        glock_release();
         return 0;
     }
     if (!found->compile_ok) CUDA_TRACE("register %s: Metal compile FAILED, launches will error\n", dname);
@@ -1173,7 +1575,7 @@ static int unix_register_func(void *args) {
         g_func_map[g_func_map_count++] = found;
     }
     a->cuda_err = found->compile_ok ? BS_CUDA_SUCCESS : BS_CUDA_ERROR_INVALID_DEVICE_FUNCTION;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
@@ -1181,7 +1583,7 @@ static int unix_register_var(void *args) {
     CudartRegisterVarArgs *a = (CudartRegisterVarArgs *)args;
     const char *dname = (const char *)(uintptr_t)a->device_name_ptr;
     if (!dname) { a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE; return 0; }
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     uint64_t mod_id = a->fatbin_handle;
     for (size_t i = 0; i < g_var_count; ++i) {
         if (g_vars[i].host_var == a->host_var) {
@@ -1190,7 +1592,7 @@ static int unix_register_var(void *args) {
             g_vars[i].device_name = strdup(dname);
             g_vars[i].size_bytes = a->size_bytes;
             a->cuda_err = BS_CUDA_SUCCESS;
-            pthread_mutex_unlock(&g_lock);
+            glock_release();
             return 0;
         }
     }
@@ -1201,15 +1603,15 @@ static int unix_register_var(void *args) {
     }
     g_vars[g_var_count++] = (VarRec){ a->host_var, mod_id, strdup(dname), a->size_bytes };
     a->cuda_err = BS_CUDA_SUCCESS;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_memcpy_to_symbol(void *args) {
     CudartMemcpySymbolArgs *a = (CudartMemcpySymbolArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     int err = a->is_async ? flush_stream_locked(a->stream_handle, 1) : flush_all_streams_locked(1);
-    if (err != BS_CUDA_SUCCESS) { a->cuda_err = err; pthread_mutex_unlock(&g_lock); return 0; }
+    if (err != BS_CUDA_SUCCESS) { a->cuda_err = err; glock_release(); return 0; }
 
     VarRec *vr = NULL;
     for (size_t i = 0; i < g_var_count; ++i) {
@@ -1224,7 +1626,7 @@ static int unix_memcpy_to_symbol(void *args) {
     }
     if (!vr) {
         a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE;
-        pthread_mutex_unlock(&g_lock);
+        glock_release();
         return 0;
     }
 
@@ -1254,13 +1656,13 @@ static int unix_memcpy_to_symbol(void *args) {
     int rc = bs_ipc_call(&g_ipc, BS_CMD_MEMCPY_TO_SYMBOL, rbuf, (uint32_t)rsz, &st, NULL, NULL, NULL);
     free(rbuf);
     a->cuda_err = (rc != 0) ? BS_CUDA_ERROR_LAUNCH_FAILED : map_bs_err(st);
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_launch_kernel(void *args) {
     CudartLaunchArgs *a = (CudartLaunchArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     KernelRec *kr = lookup_kernel_by_host(a->func);
     CUDA_TRACE("launch %s grid=%ux%ux%u block=%ux%ux%u smem=%llu stream=%#llx%s\n",
                kr ? kr->name : "<unregistered>", a->grid_x, a->grid_y, a->grid_z, a->block_x, a->block_y,
@@ -1268,7 +1670,7 @@ static int unix_launch_kernel(void *args) {
                kr && kr->compile_ok ? "" : "  -> cudaErrorInvalidDeviceFunction");
     if (!kr || !kr->compile_ok) {
         a->cuda_err = BS_CUDA_ERROR_INVALID_DEVICE_FUNCTION;
-        pthread_mutex_unlock(&g_lock);
+        glock_release();
         return 0;
     }
 
@@ -1331,15 +1733,15 @@ static int unix_launch_kernel(void *args) {
         err = flush_batch_locked(sb, 0);
     }
     a->cuda_err = err;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_func_get_attrs(void *args) {
     CudartFuncAttrsArgs *a = (CudartFuncAttrsArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     KernelRec *kr = lookup_kernel_by_host(a->func);
-    if (!kr) { a->cuda_err = BS_CUDA_ERROR_INVALID_DEVICE_FUNCTION; pthread_mutex_unlock(&g_lock); return 0; }
+    if (!kr) { a->cuda_err = BS_CUDA_ERROR_INVALID_DEVICE_FUNCTION; glock_release(); return 0; }
     BsFuncAttrsReq req = { kr->kernel_handle };
     uint32_t st = BS_ERR_IO;
     void *resp = NULL;
@@ -1362,15 +1764,15 @@ static int unix_func_get_attrs(void *args) {
         a->cuda_err = BS_CUDA_ERROR_INVALID_DEVICE_FUNCTION;
     }
     free(resp);
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_occupancy(void *args) {
     CudartOccupancyArgs *a = (CudartOccupancyArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     int err = ensure_engine_ready_locked();
-    if (err != BS_CUDA_SUCCESS) { a->cuda_err = err; pthread_mutex_unlock(&g_lock); return 0; }
+    if (err != BS_CUDA_SUCCESS) { a->cuda_err = err; glock_release(); return 0; }
     KernelRec *kr = lookup_kernel_by_host(a->func);
     int max_thr = kr && kr->max_threads_per_block ? (int)kr->max_threads_per_block : 1024;
     int bs = a->block_size > 0 ? a->block_size : max_thr;
@@ -1384,15 +1786,15 @@ static int unix_occupancy(void *args) {
     a->num_blocks = blocks_by_threads < blocks_by_smem ? blocks_by_threads : blocks_by_smem;
     if (a->num_blocks > 32) a->num_blocks = 32;
     a->cuda_err = BS_CUDA_SUCCESS;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_stream_create(void *args) {
     CudartStreamArgs *a = (CudartStreamArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     int err = ensure_engine_ready_locked();
-    if (err != BS_CUDA_SUCCESS) { a->cuda_err = err; pthread_mutex_unlock(&g_lock); return 0; }
+    if (err != BS_CUDA_SUCCESS) { a->cuda_err = err; glock_release(); return 0; }
     uint32_t st = BS_ERR_IO;
     void *resp = NULL;
     uint32_t rlen = 0;
@@ -1406,13 +1808,13 @@ static int unix_stream_create(void *args) {
         a->cuda_err = map_bs_err(st);
     }
     free(resp);
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_stream_destroy(void *args) {
     CudartStreamArgs *a = (CudartStreamArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     flush_stream_locked(a->stream_handle, 0);
     for (size_t i = 0; i < g_batch_count; ++i) {
         if (g_batches[i].stream_id == a->stream_handle) {
@@ -1425,31 +1827,31 @@ static int unix_stream_destroy(void *args) {
     uint32_t st = BS_ERR_IO;
     bs_ipc_call(&g_ipc, BS_CMD_STREAM_DESTROY, &req, sizeof(req), &st, NULL, NULL, NULL);
     a->cuda_err = map_bs_err(st);
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_stream_sync(void *args) {
     CudartStreamArgs *a = (CudartStreamArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     a->cuda_err = flush_stream_locked(a->stream_handle, 1);
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_device_sync(void *args) {
     CudartStreamArgs *a = (CudartStreamArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     a->cuda_err = flush_all_streams_locked(1);
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_event_create(void *args) {
     CudartEventArgs *a = (CudartEventArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     int err = ensure_engine_ready_locked();
-    if (err != BS_CUDA_SUCCESS) { a->cuda_err = err; pthread_mutex_unlock(&g_lock); return 0; }
+    if (err != BS_CUDA_SUCCESS) { a->cuda_err = err; glock_release(); return 0; }
     BsEventCreateReq req = { a->flags, 0 };
     uint32_t st = BS_ERR_IO;
     void *resp = NULL;
@@ -1464,24 +1866,24 @@ static int unix_event_create(void *args) {
         a->cuda_err = map_bs_err(st);
     }
     free(resp);
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_event_destroy(void *args) {
     CudartEventArgs *a = (CudartEventArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     BsEventOpReq req = { a->event_handle };
     uint32_t st = BS_ERR_IO;
     bs_ipc_call(&g_ipc, BS_CMD_EVENT_DESTROY, &req, sizeof(req), &st, NULL, NULL, NULL);
     a->cuda_err = map_bs_err(st);
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_event_record(void *args) {
     CudartEventArgs *a = (CudartEventArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     int err = flush_stream_locked(a->stream_handle, 0);
     if (err == BS_CUDA_SUCCESS) {
         BsEventRecordReq req = { a->event_handle, a->stream_handle };
@@ -1493,36 +1895,36 @@ static int unix_event_record(void *args) {
         }
     }
     a->cuda_err = err;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_event_sync(void *args) {
     CudartEventArgs *a = (CudartEventArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     flush_all_streams_locked(0);
     BsEventOpReq req = { a->event_handle };
     uint32_t st = BS_ERR_IO;
     int rc = bs_ipc_call(&g_ipc, BS_CMD_EVENT_SYNC, &req, sizeof(req), &st, NULL, NULL, NULL);
     a->cuda_err = (rc != 0) ? BS_CUDA_ERROR_LAUNCH_FAILED : map_bs_err(st);
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_event_query(void *args) {
     CudartEventArgs *a = (CudartEventArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     BsEventOpReq req = { a->event_handle };
     uint32_t st = BS_ERR_IO;
     int rc = bs_ipc_call(&g_ipc, BS_CMD_EVENT_QUERY, &req, sizeof(req), &st, NULL, NULL, NULL);
     a->cuda_err = (rc != 0) ? BS_CUDA_ERROR_LAUNCH_FAILED : map_bs_err(st);
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_event_elapsed(void *args) {
     CudartEventElapsedArgs *a = (CudartEventElapsedArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     BsEventElapsedReq req = { a->start_event, a->end_event };
     uint32_t st = BS_ERR_IO;
     void *resp = NULL;
@@ -1537,13 +1939,13 @@ static int unix_event_elapsed(void *args) {
         a->cuda_err = map_bs_err(st);
     }
     free(resp);
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_stream_wait_event(void *args) {
     CudartStreamWaitEventArgs *a = (CudartStreamWaitEventArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     int err = flush_stream_locked(a->stream_handle, 0);
     if (err == BS_CUDA_SUCCESS) {
         BsStreamWaitEventReq req = { a->stream_handle, a->event_handle, a->flags, 0 };
@@ -1552,15 +1954,15 @@ static int unix_stream_wait_event(void *args) {
         err = map_bs_err(st);
     }
     a->cuda_err = err;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_device_reset(void *args) {
     (void)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     reset_client_state_locked(0);
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
@@ -1599,7 +2001,7 @@ static ArrayRec *find_array(uint64_t handle) {
 
 static int unix_array_alloc(void *args) {
     CudartArrayAllocArgs *a = (CudartArrayAllocArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     uint32_t w = a->width ? a->width : 1u;
     uint32_t h = a->height ? a->height : 1u;
     uint32_t d = a->depth ? a->depth : 1u;
@@ -1614,7 +2016,7 @@ static int unix_array_alloc(void *args) {
     if (err != BS_CUDA_SUCCESS) {
         a->array_handle = 0;
         a->cuda_err = err;
-        pthread_mutex_unlock(&g_lock);
+        glock_release();
         return 0;
     }
     memset((void *)(uintptr_t)cpu_ptr, 0, (size_t)total_bytes);
@@ -1641,13 +2043,13 @@ static int unix_array_alloc(void *args) {
 
     a->array_handle = ar.array_handle;
     a->cuda_err = BS_CUDA_SUCCESS;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_array_free(void *args) {
     CudartArrayFreeArgs *a = (CudartArrayFreeArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     a->cuda_err = BS_CUDA_SUCCESS;
     for (size_t i = 0; i < g_arr_count; ++i) {
         if (g_arrays[i].array_handle == a->array_handle) {
@@ -1656,23 +2058,23 @@ static int unix_array_free(void *args) {
             break;
         }
     }
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_memcpy_to_array(void *args) {
     CudartArrayCopyArgs *a = (CudartArrayCopyArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     flush_all_streams_locked(1);
     ArrayRec *ar = find_array(a->dst_array);
-    if (!ar) { a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE; pthread_mutex_unlock(&g_lock); return 0; }
+    if (!ar) { a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE; glock_release(); return 0; }
     uint64_t sz = a->width_bytes;
     uint64_t pitch = ar->pitch ? (uint64_t)ar->pitch : 1ull;
     if (a->h_offset > ar->size_bytes / pitch ||
         a->w_offset > ar->size_bytes - a->h_offset * pitch ||
         sz > ar->size_bytes - (a->h_offset * pitch + a->w_offset)) {
         a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE;
-        pthread_mutex_unlock(&g_lock);
+        glock_release();
         return 0;
     }
     uint64_t off = a->h_offset * ar->pitch + a->w_offset;
@@ -1681,19 +2083,19 @@ static int unix_memcpy_to_array(void *args) {
         memmove((uint8_t *)(uintptr_t)ar->cpu_ptr + off, scpu, (size_t)sz);
     }
     a->cuda_err = BS_CUDA_SUCCESS;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_memcpy_2d_array(void *args) {
     CudartArrayCopyArgs *a = (CudartArrayCopyArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     flush_all_streams_locked(1);
     ArrayRec *ar = find_array(a->dst_array);
-    if (!ar) { a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE; pthread_mutex_unlock(&g_lock); return 0; }
+    if (!ar) { a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE; glock_release(); return 0; }
     if (a->width_bytes == 0 || a->height == 0) {
         a->cuda_err = BS_CUDA_SUCCESS;
-        pthread_mutex_unlock(&g_lock);
+        glock_release();
         return 0;
     }
     uint64_t rows = a->height;
@@ -1705,7 +2107,7 @@ static int unix_memcpy_2d_array(void *args) {
         a->w_offset > ar->size_bytes - last_row * pitch ||
         row_sz > ar->size_bytes - (last_row * pitch + a->w_offset)) {
         a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE;
-        pthread_mutex_unlock(&g_lock);
+        glock_release();
         return 0;
     }
     const uint8_t *scpu = (const uint8_t *)(uintptr_t)ptr_to_cpu_ptr(a->src_ptr, NULL);
@@ -1715,17 +2117,17 @@ static int unix_memcpy_2d_array(void *args) {
         memmove(dcpu + r * ar->pitch, scpu + r * a->spitch, (size_t)row_sz);
     }
     a->cuda_err = BS_CUDA_SUCCESS;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_array_get_info(void *args) {
     CudartArrayInfoArgs *a = (CudartArrayInfoArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     ArrayRec *ar = find_array(a->array_handle);
     if (!ar) {
         a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE;
-        pthread_mutex_unlock(&g_lock);
+        glock_release();
         return 0;
     }
     a->cpu_ptr = ar->cpu_ptr;
@@ -1738,15 +2140,15 @@ static int unix_array_get_info(void *args) {
     a->channels = ar->channels;
     a->format_kind = ar->format_kind;
     a->cuda_err = BS_CUDA_SUCCESS;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_surface_create(void *args) {
     CudartSurfaceCreateArgs *a = (CudartSurfaceCreateArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     ArrayRec *ar = find_array(a->array_handle);
-    if (!ar) { a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE; pthread_mutex_unlock(&g_lock); return 0; }
+    if (!ar) { a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE; glock_release(); return 0; }
     BsSurfaceDesc desc;
     memset(&desc, 0, sizeof(desc));
     desc.gpu_va = ar->gpu_va;
@@ -1770,27 +2172,27 @@ static int unix_surface_create(void *args) {
         a->cuda_err = BS_CUDA_ERROR_UNKNOWN;
     }
     free(resp);
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_surface_destroy(void *args) {
     CudartSurfaceDestroyArgs *a = (CudartSurfaceDestroyArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     uint64_t h = a->surf_handle;
     bs_ipc_call(&g_ipc, BS_CMD_SURFACE_DESTROY, &h, 8, NULL, NULL, NULL, NULL);
     a->cuda_err = BS_CUDA_SUCCESS;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_host_register(void *args) {
     CudartHostRegArgs *a = (CudartHostRegArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     for (size_t i = 0; i < g_host_reg_count; ++i) {
         if (g_host_regs[i].host_ptr == a->host_ptr) {
             a->cuda_err = BS_CUDA_ERROR_HOST_ALREADY_REGISTERED;
-            pthread_mutex_unlock(&g_lock);
+            glock_release();
             return 0;
         }
     }
@@ -1810,43 +2212,43 @@ static int unix_host_register(void *args) {
     } else {
         a->cuda_err = err;
     }
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_host_unregister(void *args) {
     CudartHostRegArgs *a = (CudartHostRegArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     for (size_t i = 0; i < g_host_reg_count; ++i) {
         if (g_host_regs[i].host_ptr == a->host_ptr) {
             int err = flush_all_streams_locked(1);
             if (err != BS_CUDA_SUCCESS) {
                 a->cuda_err = err;
-                pthread_mutex_unlock(&g_lock);
+                glock_release();
                 return 0;
             }
             uint64_t dev_cpu = ptr_to_cpu_ptr(g_host_regs[i].dev_ptr, NULL);
             memcpy((void *)(uintptr_t)g_host_regs[i].host_ptr, (const void *)(uintptr_t)dev_cpu, (size_t)g_host_regs[i].size_bytes);
             a->cuda_err = free_mem_locked(dev_cpu);
             if (a->cuda_err == BS_CUDA_SUCCESS) g_host_regs[i] = g_host_regs[--g_host_reg_count];
-            pthread_mutex_unlock(&g_lock);
+            glock_release();
             return 0;
         }
     }
     a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE;
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
 static int unix_host_get_devptr(void *args) {
     CudartHostRegArgs *a = (CudartHostRegArgs *)args;
-    pthread_mutex_lock(&g_lock);
+    glock_acquire();
     for (size_t i = 0; i < g_host_reg_count; ++i) {
         if (a->host_ptr >= g_host_regs[i].host_ptr &&
             a->host_ptr < g_host_regs[i].host_ptr + g_host_regs[i].size_bytes) {
             a->dev_ptr = g_host_regs[i].dev_ptr + (a->host_ptr - g_host_regs[i].host_ptr);
             a->cuda_err = BS_CUDA_SUCCESS;
-            pthread_mutex_unlock(&g_lock);
+            glock_release();
             return 0;
         }
     }
@@ -1856,7 +2258,7 @@ static int unix_host_get_devptr(void *args) {
         a->dev_ptr = a->host_ptr;
         a->cuda_err = BS_CUDA_SUCCESS;
     }
-    pthread_mutex_unlock(&g_lock);
+    glock_release();
     return 0;
 }
 
@@ -1903,4 +2305,5 @@ const unixlib_entry_t __wine_unix_call_funcs[] = {
     [CUDART_UNIX_HOST_GET_DEVPTR]   = unix_host_get_devptr,
     [CUDART_UNIX_DEVICE_WAIT_PTR_CHECK] = unix_device_sync,
     [CUDART_UNIX_ARRAY_GET_INFO]    = unix_array_get_info,
+    [CUDART_UNIX_LS_THREAD]         = unix_ls_thread,
 };

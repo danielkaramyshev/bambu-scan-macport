@@ -48,7 +48,8 @@ enum CudartUnixOp {
     CUDART_UNIX_HOST_UNREGISTER   = 35,
     CUDART_UNIX_HOST_GET_DEVPTR   = 36,
     CUDART_UNIX_DEVICE_WAIT_PTR_CHECK = 37,
-    CUDART_UNIX_ARRAY_GET_INFO    = 38
+    CUDART_UNIX_ARRAY_GET_INFO    = 38,
+    CUDART_UNIX_LS_THREAD         = 39  /* BAMBUSCAN_CUDA_LOCKSTATS only: tell the unix side the caller's Windows TID */
 };
 
 typedef struct CudartInitArgs {
@@ -297,6 +298,11 @@ typedef struct CudartArrayInfoArgs {
     uint32_t format_kind;
     int32_t  cuda_err;
 } CudartArrayInfoArgs;
+
+typedef struct CudartLsThreadArgs {
+    uint32_t tid;
+    uint32_t reserved;
+} CudartLsThreadArgs;
 
 #pragma pack(pop)
 

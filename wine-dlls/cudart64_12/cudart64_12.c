@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "cudart_unixlib.h"
@@ -89,7 +90,79 @@ static void live_surface_destroyed(uint64_t surf);
 static void live_upload_dirty(int already_synced);
 static volatile LONG g_live_count;
 
-static int unix_call(unsigned int op, void *args) {
+/* BAMBUSCAN_CUDA_LOCKSTATS=1: time every unix call and log the slow ones ([cudart-pe] lines on stderr). Off: one branch. */
+static int g_ls_on = 0;
+static DWORD g_ls_thr_ms = 50;
+static DWORD g_tls_ls = TLS_OUT_OF_INDEXES;
+static LARGE_INTEGER g_ls_freq;
+static const char *const k_ls_op_names[] = {
+    "INIT", "SHUTDOWN", "ALLOC", "FREE", "MEMCPY", "MEMCPY_2D", "MEMSET", "MEM_INFO", "REGISTER_FATBIN",
+    "UNREGISTER_FATBIN", "REGISTER_FUNC", "REGISTER_VAR", "MEMCPY_TO_SYMBOL", "LAUNCH_KERNEL", "FUNC_GET_ATTRS",
+    "OCCUPANCY", "STREAM_CREATE", "STREAM_DESTROY", "STREAM_SYNC", "DEVICE_SYNC", "EVENT_CREATE", "EVENT_DESTROY",
+    "EVENT_RECORD", "EVENT_SYNC", "EVENT_QUERY", "EVENT_ELAPSED", "STREAM_WAIT_EVENT", "DEVICE_RESET", "ARRAY_ALLOC",
+    "ARRAY_FREE", "MEMCPY_TO_ARRAY", "MEMCPY_2D_ARRAY", "SURFACE_CREATE", "SURFACE_DESTROY", "HOST_REGISTER",
+    "HOST_UNREGISTER", "HOST_GET_DEVPTR", "DEVICE_WAIT_PTR_CHECK", "ARRAY_GET_INFO", "LS_THREAD"
+};
+
+/* "name.dll+0xoff" for an address, only the file name of the module. */
+static void ls_where(const void *addr, char *out, size_t cap) {
+    HMODULE m = NULL;
+    char path[MAX_PATH];
+    if (addr && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)addr, &m) &&
+        GetModuleFileNameA(m, path, sizeof(path))) {
+        const char *base = path;
+        for (const char *c = path; *c; ++c) if (*c == '\\' || *c == '/') base = c + 1;
+        snprintf(out, cap, "%.60s+0x%llx", base, (unsigned long long)((const char *)addr - (const char *)m));
+    } else {
+        snprintf(out, cap, "?+%p", addr);
+    }
+}
+
+static void ls_pe_log(unsigned int op, double ms, const void *api) {
+    /* api = return address inside this DLL (which cudart entry point); caller = first frame outside it (the app) */
+    void *frames[16];
+    const void *ext = api;
+    USHORT n = RtlCaptureStackBackTrace(1, 16, frames, NULL);
+    for (USHORT i = 0; i < n; ++i) {
+        HMODULE m = NULL;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)frames[i], &m) && m != g_hinst) { ext = frames[i]; break; }
+    }
+    char caller[96], via[96], line[384];
+    ls_where(ext, caller, sizeof(caller));
+    ls_where(api, via, sizeof(via));
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    int len = snprintf(line, sizeof(line), "[cudart-pe] %04d-%02d-%02d %02d:%02d:%02d.%03d tid=%lu op=%s total=%.1fms caller=%s api=%s\n",
+                       t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
+                       (unsigned long)GetCurrentThreadId(),
+                       op < sizeof(k_ls_op_names) / sizeof(k_ls_op_names[0]) ? k_ls_op_names[op] : "?", ms, caller, via);
+    DWORD w;
+    if (len > 0) WriteFile(GetStdHandle(STD_ERROR_HANDLE), line, (DWORD)(len < (int)sizeof(line) ? len : (int)sizeof(line) - 1), &w, NULL);
+}
+
+static int unix_call_ls(unsigned int op, void *args) __attribute__((noinline));
+static int unix_call_ls(unsigned int op, void *args) {
+    const void *api = __builtin_return_address(0);
+    if (!g_dispatcher || !g_unix_handle) return 3;
+    if (g_tls_ls != TLS_OUT_OF_INDEXES && !TlsGetValue(g_tls_ls)) {
+        /* first call of this thread: let the unix side label it with the Windows TID */
+        TlsSetValue(g_tls_ls, (LPVOID)1);
+        CudartLsThreadArgs la = { GetCurrentThreadId(), 0 };
+        g_dispatcher(g_unix_handle, CUDART_UNIX_LS_THREAD, &la);
+    }
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    NTSTATUS st = g_dispatcher(g_unix_handle, op, args);
+    QueryPerformanceCounter(&t1);
+    double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)g_ls_freq.QuadPart;
+    if (ms >= (double)g_ls_thr_ms) ls_pe_log(op, ms, api);
+    return (st == 0) ? 0 : 999;
+}
+
+static inline __attribute__((always_inline)) int unix_call(unsigned int op, void *args) {
+    if (__builtin_expect(g_ls_on, 0)) return unix_call_ls(op, args);
     if (!g_dispatcher || !g_unix_handle) return 3; /* cudaErrorInitializationError */
     NTSTATUS st = g_dispatcher(g_unix_handle, op, args);
     return (st == 0) ? 0 : 999;
@@ -132,6 +205,15 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         g_hinst = hinst;
         g_tls_err = TlsAlloc();
         g_tls_cfg = TlsAlloc();
+        char ls_env[16];
+        DWORD ls_len = GetEnvironmentVariableA("BAMBUSCAN_CUDA_LOCKSTATS", ls_env, sizeof(ls_env));
+        if (ls_len && ls_len < sizeof(ls_env) && !strcmp(ls_env, "1")) {
+            ls_len = GetEnvironmentVariableA("BAMBUSCAN_CUDA_LOCKSTATS_MS", ls_env, sizeof(ls_env));
+            if (ls_len && ls_len < sizeof(ls_env) && atoi(ls_env) > 0) g_ls_thr_ms = (DWORD)atoi(ls_env);
+            QueryPerformanceFrequency(&g_ls_freq);
+            g_tls_ls = TlsAlloc();
+            g_ls_on = 1;
+        }
         HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
         if (ntdll) {
             pfn_NtQueryVirtualMemory p_qvm = (pfn_NtQueryVirtualMemory)(void *)GetProcAddress(ntdll, "NtQueryVirtualMemory");
@@ -153,6 +235,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         }
         if (g_tls_err != TLS_OUT_OF_INDEXES) TlsFree(g_tls_err);
         if (g_tls_cfg != TLS_OUT_OF_INDEXES) TlsFree(g_tls_cfg);
+        if (g_tls_ls != TLS_OUT_OF_INDEXES) TlsFree(g_tls_ls);
     }
     return TRUE;
 }
